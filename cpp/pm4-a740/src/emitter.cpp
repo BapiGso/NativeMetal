@@ -289,7 +289,7 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     const auto r2m0 = CP_REG_TO_MEM_0(
-        .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
+        .reg = writer.cp_always_on_counter_reg(),
         .cnt = 2,
         ._64b = true,
     );
@@ -362,6 +362,9 @@ static_assert(2u * (kProfPcN + kProfVfdN + kProfVpcN + kProfTseN + kProfRbN) + 2
 static_assert(kProfCtrDwords == NM_PM4_PROF_CTR_DWORDS, "profile counter layout");
 
 NmEmitStatus emit_prof_ctr_select(IbWriter &writer) {
+    // The counter blocks above are raw A7XX RBBM/select offsets (and slot 0 is reserved by the
+    // UniXNU kernel); gen8 moves them, so the counter modes are A7XX-only and a no-op on A8XX.
+    if (writer.is_a8xx()) return NM_EMIT_OK;
     NmEmitStatus st = writer.ensure_budget(64u, 0u, 0u, 0u);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -389,6 +392,7 @@ NmEmitStatus emit_prof_ctr_select(IbWriter &writer) {
 }
 
 NmEmitStatus emit_prof_ctr_snapshot(IbWriter &writer, uint32_t slot) {
+    if (writer.is_a8xx()) return NM_EMIT_OK; // A7XX-only counter layout (see emit_prof_ctr_select)
     const uint64_t base = t_prof.ts_bo_va + NM_PM4_PROF_CTR_OFFSET +
                           static_cast<uint64_t>(slot) * (kProfCtrDwords * 4ULL);
     if (prof_ctrs_geom_mode()) {
@@ -450,7 +454,7 @@ NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     const auto r2m0 = CP_REG_TO_MEM_0(
-        .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
+        .reg = writer.cp_always_on_counter_reg(),
         .cnt = 2,
         ._64b = true,
     );
@@ -10527,7 +10531,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 if (st != NM_EMIT_OK) return st;
 
                 const auto r2m0 = CP_REG_TO_MEM_0(
-                    .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
+                    .reg = __CP_ALWAYS_ON_COUNTER<CHIP>({}).reg,
                     .cnt = 2,
                     ._64b = true,
                 );
