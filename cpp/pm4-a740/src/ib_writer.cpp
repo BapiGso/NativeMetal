@@ -1030,7 +1030,7 @@ bool IbWriter::fast_sync_enabled() const {
     if (is_a8xx()) {
         static const bool sA8xxFastSync = []() {
             const char *e = std::getenv("NATIVE_METAL_A8XX_FAST_SYNC");
-            return e && e[0] != '\0' && e[0] != '0';
+            return !(e && e[0] == '0' && e[1] == '\0');
         }();
         return sA8xxFastSync;
     }
@@ -1663,7 +1663,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     // when NM_DIRTY_BLIT_CACHE is set (e.g. deferred A2D clear-only pass).
     const bool is_heap_aliased = (resource_hints & 8u) != 0u;
     const bool color_multi_mrt_incoherent =
-        (!is_a750() && src_stages == NM_STAGE_COLOR_OUTPUT && dst_stages == NM_STAGE_COLOR_OUTPUT &&
+        (!has_concurrent_resolve() && src_stages == NM_STAGE_COLOR_OUTPUT && dst_stages == NM_STAGE_COLOR_OUTPUT &&
          ccu_color_multi_mrt_or_layered_);
     if (fast_ccu && !is_heap_aliased && src_stages != 0u && src_stages == dst_stages &&
         ((src_stages == NM_STAGE_COLOR_OUTPUT && !color_multi_mrt_incoherent) ||
@@ -1766,6 +1766,50 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     // never re-bypass those guards here after Fast Path A intentionally rejected the barrier.
     const bool has_dirty_uche =
         (dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u;
+    // SP-only barrier without CCU work: WFI (+ CCHE invalidate). Upstream dropped this path for
+    // A750 in v425-v469; A8XX keeps it as validated on Adreno 830.
+    const bool has_dirty_cp_mem = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
+    const bool dst_has_non_sp =
+        (dst_stages == 0u) || ((dst_stages & ~kShaderStages) != 0u);
+    const bool sp_only_no_ccu_barrier =
+        is_a8xx() && fast_ccu && !exact_dirty_domains_disabled() &&
+        !is_indirect_read &&
+        !want_ccu_clean && !has_dirty_cp_mem && !dst_has_non_sp &&
+        ((resource_hints & 2u) == 0u);
+    if (sp_only_no_ccu_barrier) {
+        if (log_fast_sync_enabled()) {
+            record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
+        }
+        g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
+        g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
+        g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
+        // Pure standalone non-UBWC, non-buffer texture CS->SP barriers (bit 5 set, no buffer/heap
+        // bits 2/3/4): textures are NEVER read through Adreno's Constant Cache (CCHE), only via
+        // TP L1 -> UCHE L2, so WFI alone ensures coherency without flushing CCHE!
+        const bool pure_tex_no_cche =
+            !is_explicit_untracked &&
+            ((resource_hints & 32u) != 0u) && ((resource_hints & (4u | 8u | 16u)) == 0u);
+        if (barrier_wfi_done_ && (pure_tex_no_cche || barrier_cche_invalidated_)) {
+            return maybe_emit_bv_wait_for_br(dst_stages);
+        }
+        struct ScopedBarrierEmit {
+            bool &flag;
+            explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+            ~ScopedBarrierEmit() { flag = false; }
+        } scoped_guard(in_barrier_emit_);
+        if (!barrier_wfi_done_) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_wfi_done_ = true;
+        }
+        if (!pure_tex_no_cche && !barrier_cche_invalidated_) {
+            // Mesa Turnip tu_cmd_buffer.cc:405-406: WFI -> CP_CCHE_INVALIDATE only (no second WFI).
+            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_cche_invalidated_ = true;
+        }
+        return maybe_emit_bv_wait_for_br(dst_stages);
+    }
     const bool uche_inv_needed = invalidate_reads && (!fast_ccu || dst_has_non_ccu);
     const bool want_uche_clean =
         !barrier_uche_flushed_ &&
@@ -2201,7 +2245,7 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    if (is_a750() && !has_dirty_uche() && !sSplitAllBarriersFb) {
+    if (has_subpass_fence() && !has_dirty_uche() && !sSplitAllBarriersFb) {
         if (!sNoSubpassFence) {
             // Upstream Mesa Turnip (b3068ad7f0, a7xx_gen3 has_subpass_fence=true,
             // subpass_fence_cleans_resolve=true): on Adreno 750 in GMEM mode, a single
