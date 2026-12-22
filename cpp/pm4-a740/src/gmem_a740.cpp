@@ -1843,8 +1843,9 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
     );
     const auto gras_render_init = GRAS_SU_RENDER_CNTL(CHIP, .fs_disable = false);
     const auto sp_render_init = SP_RENDER_CNTL(CHIP, .fs_disable = false);
-    const auto fb_prim_mode =
-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+    // A830 keeps FLUSH_PER_OVERLAP_AND_OVERWRITE, as validated on hardware.
+    const auto fb_prim_mode = (writer.is_a750() || writer.is_a8xx()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE
+                                                                     : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         CHIP,
         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,

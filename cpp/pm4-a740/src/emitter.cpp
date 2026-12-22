@@ -2559,8 +2559,10 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     const bool want_flush =
                         pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
                     if (want_flush != pstate.single_prim_flush_active) {
-                        const auto fb_prim_mode =
-                            dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+                        // A830 keeps FLUSH_PER_OVERLAP_AND_OVERWRITE, as validated on hardware.
+                        const auto fb_prim_mode = (dst_writer.is_a750() || dst_writer.is_a8xx())
+                                                      ? FLUSH_PER_OVERLAP_AND_OVERWRITE
+                                                      : FLUSH_PER_OVERLAP;
                         const auto gras_sc = GRAS_SC_CNTL(
                             CHIP,
                             .single_prim_mode = want_flush ? fb_prim_mode : NO_FLUSH,
