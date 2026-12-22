@@ -1079,6 +1079,9 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     // WindowServer has such a fragment shader); anything above is not an ir3 value.
     {
         std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
+#if NM_PM4_ENABLE_A8XX
+        chips.push_back(NM_ADRENO830_CHIP_ID);
+#endif
         for (const uint32_t chip : chips) {
             for (const uint32_t bs : {64u, 65u}) {
                 for (const bool fs : {false, true}) {
