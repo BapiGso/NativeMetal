@@ -1,0 +1,45 @@
+name: split-check
+on:
+  push:
+    branches: [ci/split-check]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: macos ${{ matrix.ref }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [split/p0-base]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - name: toolchains
+        shell: bash {0}
+        run: |
+          command -v rustup || brew install rustup
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          xcrun clang++ --version | head -1; xcrun --sdk macosx --show-sdk-version; sw_vers; cargo --version
+      - name: ObjC host runtime test (tools/run_objc_tests.py), backtrace on crash
+        shell: bash {0}
+        run: |
+          python3 - <<'EOF'
+          p = "tools/run_objc_tests.py"
+          s = open(p).read()
+          old = "        run([str(bin_path)])"
+          assert old in s
+          s = s.replace(old, '        __import__("shutil").copy(bin_path, "nmv2_test_bin"); run([str(bin_path)])')
+          open(p, "w").write(s)
+          EOF
+          python3 tools/run_objc_tests.py > objc-test.log 2>&1
+          rc=$?
+          grep -E "^PASS" objc-test.log | tail -3
+          grep -vE "^warning|^ *(-->|=|\||[0-9]+ \|)|^$" objc-test.log | tail -25
+          echo "SUMMARY objc-host-test rc=$rc passes=$(grep -c '^PASS' objc-test.log)"
+          if [ $rc -ne 0 ] && [ -x nmv2_test_bin ]; then
+            lldb --batch -o run -k "bt 30" -k quit ./nmv2_test_bin 2>&1 | grep -vE "^PASS" | tail -60
+          fi
