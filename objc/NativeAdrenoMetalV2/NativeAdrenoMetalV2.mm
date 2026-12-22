@@ -4282,6 +4282,26 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     return NO;
 }
 
+// Tier-2 null slots. The packers below give the A6XX/A7XX layouts (Mesa Turnip's tu_null_descriptor
+// and a default sampler). A8XX lays texture and sampler descriptors out differently, so A830 keeps
+// all-zero null slots, as it ran on hardware, until an A8XX null descriptor is validated there.
+static inline void nm_v2_pack_null_tex_desc(uint32_t chipId, uint32_t out[16]) {
+    if (chipId == NM_ADRENO830_CHIP_ID) {
+        memset(out, 0, NM_A740_BINDLESS_DESC_BYTES);
+        return;
+    }
+    (void)nm_a740_pack_null_texture_descriptor(out);
+}
+
+static inline void nm_v2_pack_null_smp_desc(uint32_t chipId, uint32_t out[16]) {
+    if (chipId == NM_ADRENO830_CHIP_ID) {
+        memset(out, 0, NM_A740_BINDLESS_DESC_BYTES);
+        return;
+    }
+    const NmA740SamplerDescParams params{};
+    (void)nm_a740_pack_sampler_descriptor(&params, out);
+}
+
 @implementation NMV2DeviceState
 - (void)_registerBufferVa:(uint64_t)gpuVa length:(uint64_t)length res:(const NmV2ResourceInfo &)res owner:(NMV2Buffer *)owner {
     if (gpuVa == 0ULL || res.token_id == 0ULL || !owner) return;
@@ -9740,8 +9760,9 @@ nmv2_ios_root_unlocked:
         // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
         // null texture descriptor (FMT6_8_8_8_8_UNORM + A6XX_TEX_BUFFER + SWIZ_ZERO x4,
         // WIDTH=0/HEIGHT=0/BASE=0) so unbound/nil/retired slots never feed FMT6_NONE into TPL1.
+        // A830 keeps zeros (nm_v2_pack_null_tex_desc).
         uint32_t nullTex[16]{};
-        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+        nm_v2_pack_null_tex_desc(_devInfo.chip_id, nullTex);
         uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
         for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
             memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
@@ -9758,10 +9779,9 @@ nmv2_ios_root_unlocked:
             return NO;
         }
         // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
-        // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0).
+        // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0). A830 keeps zeros.
         uint32_t nullSmp[16]{};
-        const NmA740SamplerDescParams nullSmpParams{};
-        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        nm_v2_pack_null_smp_desc(_devInfo.chip_id, nullSmp);
         uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
         for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
             memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
@@ -9781,7 +9801,7 @@ nmv2_ios_root_unlocked:
     BOOL texZeroed = NO;
     uint32_t nullTex[16]{};
     if (!_tier2TexRetireQueue.empty()) {
-        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+        nm_v2_pack_null_tex_desc(_devInfo.chip_id, nullTex);
     }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
@@ -9799,8 +9819,7 @@ nmv2_ios_root_unlocked:
     BOOL smpZeroed = NO;
     uint32_t nullSmp[16]{};
     if (!_tier2SmpRetireQueue.empty()) {
-        const NmA740SamplerDescParams nullSmpParams{};
-        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        nm_v2_pack_null_smp_desc(_devInfo.chip_id, nullSmp);
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
@@ -9849,7 +9868,7 @@ nmv2_ios_root_unlocked:
                 _tier2TexRetireQueue.push_back({submitted, slot});
             } else {
                 uint32_t nullTex[16]{};
-                (void)nm_a740_pack_null_texture_descriptor(nullTex);
+                nm_v2_pack_null_tex_desc(_devInfo.chip_id, nullTex);
                 memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
                 nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                                 _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
@@ -9891,8 +9910,7 @@ nmv2_ios_root_unlocked:
                 _tier2SmpRetireQueue.push_back({submitted, slot});
             } else {
                 uint32_t nullSmp[16]{};
-                const NmA740SamplerDescParams nullSmpParams{};
-                (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+                nm_v2_pack_null_smp_desc(_devInfo.chip_id, nullSmp);
                 memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
                 nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                                 _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
@@ -28206,7 +28224,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            (const uint8_t *)tpSt->_tier2TexHeap.cpu_ptr + (uint64_t)texSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    (void)nm_a740_pack_null_texture_descriptor(dstDesc);
+                    nm_v2_pack_null_tex_desc(nm_v2_state_chip_id(tpSt), dstDesc);
                 }
                 continue;
             }
@@ -28218,8 +28236,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            (const uint8_t *)tpSt->_tier2SmpHeap.cpu_ptr + (uint64_t)smpSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    const NmA740SamplerDescParams nullSmpParams{};
-                    (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, dstDesc);
+                    nm_v2_pack_null_smp_desc(nm_v2_state_chip_id(tpSt), dstDesc);
                 }
                 continue;
             }
