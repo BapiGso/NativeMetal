@@ -11193,6 +11193,66 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_shader *nir = built.nir;
     res.meta = std::move(built.meta);
 
+    // Tail duplication (STRUCT_TAIL) structures early-out CFGs without a pc variable, but on
+    // uber-shaders it can grow the code until ir3 spills (QuartzCore fixed_frag_*: 391 KB and
+    // 1 KB of pvtmem with it, 344 KB and no spill without). On gen8 also compile without it when
+    // the shader is huge or its first variant spills, and keep the version that spills less.
+    // Gen8 only, so A740/A750 binaries do not change.
+    static const bool s_no_tail_retry = []() {
+        const char *off = std::getenv("NM_AIR_NO_STRUCT_TAIL_RETRY");
+        const char *tail_off = std::getenv("NM_AIR_DISABLE_STRUCT_TAIL");
+        return (off && off[0] != '\0' && off[0] != '0') ||
+               (tail_off && tail_off[0] != '\0' && tail_off[0] != '0');
+    }();
+    static const bool s_log_tail = []() {
+        const char *e = std::getenv("NATIVE_METAL_LOG_STRUCT_TAIL");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    constexpr uint32_t kHugeNirInstrs = 20000u;
+    auto count_instrs = [](nir_shader *s) -> uint32_t {
+        uint32_t n = 0u;
+        nir_foreach_function_impl (impl, s) {
+            nir_foreach_block (block, impl) {
+                n += exec_list_length(&block->instr_list);
+            }
+        }
+        return n;
+    };
+    LoweringResult no_tail_res;
+    bool have_no_tail = false;
+    const uint32_t tail_instrs =
+        (compiler->gen >= 8u && !opts.no_struct_tail && !s_no_tail_retry && !legacy_v34_mode() &&
+         (entry.stage == AirStage::Fragment || entry.stage == AirStage::Compute))
+            ? count_instrs(nir)
+            : 0u;
+    // Compiles without tail duplication into no_tail_res. Returns false if that fails or the
+    // lowered NIR has the same size, i.e. nothing was duplicated. (The raw size says nothing about
+    // which one ends up smaller: pc-variable code is larger here and shrinks later.)
+    auto try_no_tail = [&]() -> bool {
+        LoweringOptions alt_opts = opts;
+        alt_opts.no_struct_tail = true;
+        NirBuildOutput probe = lower_air_to_nir(compiler, mod, entry, alt_opts);
+        const uint32_t alt_instrs =
+            (probe.status == NM_AIR_OK && probe.nir) ? count_instrs(probe.nir) : tail_instrs;
+        if (probe.nir) ralloc_free(probe.nir);
+        if (alt_instrs == tail_instrs) return false;
+        no_tail_res = compile_air_entry_to_ir3(mesa_ir3_compiler, chip_id, mod, entry, alt_opts,
+                                               mesa_ir3_safe_compiler);
+        have_no_tail = no_tail_res.status == NM_AIR_OK;
+        if (s_log_tail) {
+            std::fprintf(stderr, "[NM-AIR] NO-TAIL fn=%s nir=%u->%u st=%d pvt=%u waves=%u bytes=%zu\n",
+                         entry.func_name.c_str(), tail_instrs, alt_instrs,
+                         static_cast<int>(no_tail_res.status), no_tail_res.reflection.pvtmem_size_bytes,
+                         no_tail_res.reflection.max_waves, no_tail_res.ir3_bytes.size());
+        }
+        return have_no_tail;
+    };
+    const bool huge_with_tail = tail_instrs >= kHugeNirInstrs;
+    if (huge_with_tail && try_no_tail() && no_tail_res.reflection.pvtmem_size_bytes == 0u) {
+        ralloc_free(nir);
+        return no_tail_res;
+    }
+
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir raw");
 #endif
@@ -11751,6 +11811,20 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     note_tried(first_hash, v);
+
+    if (tail_instrs != 0u && !huge_with_tail && v->pvtmem_size > 0u && try_no_tail() &&
+        no_tail_res.reflection.pvtmem_size_bytes == 0u) {
+        ir3_shader_destroy(shader);
+        if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
+        if (pre_licm_nir) ralloc_free(pre_licm_nir);
+        if (pre_f2f32_phi_nir) ralloc_free(pre_f2f32_phi_nir);
+        if (pre_hoist_nir) ralloc_free(pre_hoist_nir);
+        if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
+        if (spill_retry_nir) ralloc_free(spill_retry_nir);
+        if (w128_retry_nir) ralloc_free(w128_retry_nir);
+        if (safe_delay_nir) ralloc_free(safe_delay_nir);
+        return no_tail_res;
+    }
 
     struct ir3_shader_options final_sh_opts = sh_opts;
     if (spill_retry_nir) {
@@ -12745,6 +12819,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             ralloc_free(safe_delay_nir);
             safe_delay_nir = nullptr;
         }
+    }
+
+    if (have_no_tail && no_tail_res.reflection.pvtmem_size_bytes < v->pvtmem_size) {
+        ir3_shader_destroy(shader);
+        return no_tail_res;
     }
 
     uint32_t max_waves = v->info.max_waves;
